@@ -1,0 +1,8 @@
+node_modules/
+.env
+Frontend/public/HelpVideos/
+Backend/Images/
+.DS_Store
+*.zip
+*.rar
+*.7z
