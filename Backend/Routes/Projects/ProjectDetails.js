@@ -649,6 +649,60 @@ router.get("/employee-day-reports/:employeeId", async (req, res) => {
   }
 });
 
+// Returns the earliest day-report date per task/activity for the given employee+project
+// Used to determine actual start time for concurrent task status calculation
+router.get("/task-actual-times/:employeeId", async (req, res) => {
+  try {
+    const { employeeId } = req.params;
+    const { projectId } = req.query;
+
+    if (!employeeId || !projectId) {
+      return res.status(400).json({
+        success: false,
+        message: "employeeId and projectId are required",
+      });
+    }
+
+    // Fetch all day reports for this employee+project, sorted oldest first
+    const dayReports = await DayReport.find({
+      employeeID: employeeId,
+      projectId: projectId,
+    })
+      .sort({ createdAt: 1 })
+      .select("taskId activityId createdAt")
+      .lean();
+
+    // Build map: taskId_activityId → earliest createdAt
+    const firstDateMap = {};
+    dayReports.forEach((report) => {
+      const key = `${report.taskId}_${report.activityId || "null"}`;
+      if (!firstDateMap[key]) {
+        firstDateMap[key] = report.createdAt;
+      }
+    });
+
+    const result = Object.entries(firstDateMap).map(([key, firstDate]) => {
+      const separatorIdx = key.indexOf("_");
+      const taskId = key.substring(0, separatorIdx);
+      const activityId = key.substring(separatorIdx + 1);
+      return {
+        taskId,
+        activityId: activityId === "null" ? null : activityId,
+        firstDayReportDate: firstDate,
+      };
+    });
+
+    res.status(200).json({ success: true, data: result });
+  } catch (err) {
+    console.error("Error fetching task actual times:", err);
+    res.status(500).json({
+      success: false,
+      message: "Failed to fetch task actual times",
+      error: err.message,
+    });
+  }
+});
+
 router.put("/updateEmployees", async (req, res) => {
   try {
     const { projectId, employees } = req.body;

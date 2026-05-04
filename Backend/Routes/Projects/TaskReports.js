@@ -397,14 +397,25 @@ const calculateTaskPercentage = (task) => {
 const syncTaskToLatestNormalReport = async (report) => {
   if (!report || !report.taskId) return;
 
-  const taskFilter = { taskId: report.taskId, isDeleted: false };
+  const taskFilter = { taskId: report.taskId };
   if (report.activityId) taskFilter.activityId = report.activityId;
 
-  const latestReport = await TaskReports.find(taskFilter)
-    .sort({ createdAt: -1 })
-    .limit(1);
+  // Get latest from both collections
+  const [normalReport, reviewReport] = await Promise.all([
+    TaskReports.findOne(taskFilter).sort({ createdAt: -1 }),
+    TaskReportsReview.findOne(taskFilter).sort({ createdAt: -1 })
+  ]);
 
-  if (!latestReport || latestReport.length === 0) {
+  let latest = null;
+  if (normalReport && reviewReport) {
+    latest = new Date(normalReport.createdAt) > new Date(reviewReport.createdAt) 
+      ? normalReport 
+      : reviewReport;
+  } else {
+    latest = normalReport || reviewReport;
+  }
+
+  if (!latest) {
     if (report.activityId) {
       await Tasks.findOneAndUpdate(
         { _id: report.taskId },
@@ -436,7 +447,7 @@ const syncTaskToLatestNormalReport = async (report) => {
     return;
   }
 
-  const latest = latestReport[0];
+
 
   if (report.activityId) {
     await Tasks.findOneAndUpdate(
@@ -519,6 +530,24 @@ router.put("/:reportId", async (req, res) => {
     if (actualEndDate !== undefined) updateFields.actualEndDate = actualEndDate;
     if (actualEndTime !== undefined) updateFields.actualEndTime = actualEndTime;
 
+    // Recalculate manpower cost if time fields changed
+    if (actualStartDate || actualStartTime || actualEndDate || actualEndTime) {
+      const sDate = actualStartDate || report.actualStartDate;
+      const sTime = actualStartTime || report.actualStartTime;
+      const eDate = actualEndDate || report.actualEndDate;
+      const eTime = actualEndTime || report.actualEndTime;
+      
+      const newLabourCost = await calcLabourCost(report.employeeID, sDate, sTime, eDate, eTime);
+      if (newLabourCost !== null) {
+        updateFields.calculatedManpowerCost = newLabourCost;
+        
+        // Also update the Labour item in the budget if this is a normal report
+        if (collection === "normal") {
+          updateFields.budget = replaceLabourInBudget(report.budget, newLabourCost);
+        }
+      }
+    }
+
     console.log("📝 Update fields:", updateFields);
 
     if (collection === "review" && budget !== undefined) {
@@ -530,11 +559,44 @@ router.put("/:reportId", async (req, res) => {
       }));
     }
 
-    const updatedReport = await (collection === "normal"
-      ? TaskReports.findByIdAndUpdate(reportId, updateFields, { new: true })
-      : TaskReportsReview.findByIdAndUpdate(reportId, updateFields, {
-          new: true,
-        }));
+    let updatedReport;
+    if (collection === "normal" && updateFields.status === "underReview") {
+      // ── Move from Normal to Review ──
+      console.log("🔄 Moving report from Normal to Review collection...");
+      
+      // 1. Clean up Task/Activity budget to avoid double counting
+      if (report.activityId) {
+        await Tasks.updateOne(
+          { _id: report.taskId },
+          { $pull: { "activities.$[act].budget": { taskReportId: reportId.toString() } } },
+          { arrayFilters: [{ "act._id": report.activityId }] }
+        );
+      } else {
+        await Tasks.updateOne(
+          { _id: report.taskId, budget: { $type: "array" } },
+          { $pull: { budget: { taskReportId: reportId.toString() } } }
+        );
+      }
+
+      const reportData = report.toObject();
+      delete reportData._id;
+      
+      updatedReport = await TaskReportsReview.create({
+        ...reportData,
+        ...updateFields,
+        createdAt: report.createdAt
+      });
+      
+      await TaskReports.findByIdAndDelete(reportId);
+      collection = "review"; 
+    } else {
+      // ── Standard Update ──
+      updatedReport = await (collection === "normal"
+        ? TaskReports.findByIdAndUpdate(reportId, updateFields, { new: true })
+        : TaskReportsReview.findByIdAndUpdate(reportId, updateFields, {
+            new: true,
+          }));
+    }
 
     console.log("✅ Report updated successfully:", updatedReport?._id);
 
@@ -590,9 +652,10 @@ router.put("/:reportId", async (req, res) => {
         }
       }
 
-      // ── Sync latest report status/percentage to task ──
-      await syncTaskToLatestNormalReport(report);
     }
+
+    // ── Sync latest report status/percentage to task ──
+    await syncTaskToLatestNormalReport(report);
 
     res.status(200).json({
       message: "Report updated successfully",
@@ -736,7 +799,7 @@ router.put("/verify/:reportId", async (req, res) => {
 
         updateData = {
           "activities.$[elem].percentage": Number(percentage),
-          "activities.$[elem].status": status || reviewReport.status,
+          "activities.$[elem].status": approvedReport.status,
           "activities.$[elem].budget": [...existingBudget, ...budgetToAdd],
         };
       } else {
@@ -745,7 +808,7 @@ router.put("/verify/:reportId", async (req, res) => {
 
         updateData = {
           percentage: Number(percentage),
-          status: status || reviewReport.status,
+          status: approvedReport.status,
           budget: [...existingBudget, ...budgetToAdd],
         };
       }

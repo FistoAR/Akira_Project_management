@@ -512,51 +512,26 @@ const taskCommunicate = new mongoose.Schema(
   { timestamps: true }
 );
 
-const HistoryRoi = new mongoose.Schema(
-  {
-    initialBudget: { type: String, default: "0.00" },
-    totalBudget: { type: String, default: "" },
-    roiPeriod: { type: String, default: "" },
-    plannedCost: { type: String, default: "0.00" },
-    actualCost: { type: String, default: "0.00" },
-    status: {
-      type: String,
-      enum: ["accepted", "denied", "requested"],
-      default: "accepted",
-    },
-    updatedAt: { type: String, default: "" },
-    updatedBy: { type: String, default: "" },
-    remarks: { type: String, default: "" },
-    createdAt: { type: Date, default: Date.now },
-    createdBy: { type: String, default: "" },
-    notificationFlag: { type: Boolean, default: false },
-  },
-  { _id: true }
-);
-
-const FinalisedRoi = new mongoose.Schema(
-  {
-    finalized: {
-      initialBudget: { type: String, default: "0.00" },
-      totalBudget: { type: String, default: "" },
-      roiPeriod: { type: String, default: "" },
-      plannedCost: { type: String, default: "0.00" },
-      actualCost: { type: String, default: "0.00" },
-      finalizedAt: { type: String, default: "" },
-      finalizedBy: { type: String, default: "" },
-      historyId: { type: String, default: "" },
-    },
-    history: [HistoryRoi],
-  },
-  { _id: false }
-);
-
 const Roi = new mongoose.Schema(
   {
     projectId: { type: String, required: true, unique: true },
     employeeId: { type: String, default: "" },
     costType: { type: String, default: "INR" },
-    ReturnOfInvestment: FinalisedRoi,
+    budget1: { type: String, default: "0.00" },
+    budget2: { type: String, default: "0.00" },
+    totalBudget: { type: String, default: "0.00" },
+    roiPeriod: { type: String, default: "" },
+    roiNotUpdatedReadBy: [String], // Track who read the "ROI not updated" alert
+    monthlyReturns: [
+      {
+        amount: { type: String, default: "0.00" },
+        month: { type: String, default: "" },
+        employeeId: { type: String, default: "" },
+        remarks: { type: String, default: "" },
+        readBy: [String], // Track who read this specific return
+        createdAt: { type: Date, default: Date.now },
+      },
+    ],
   },
   { timestamps: true }
 );
@@ -598,6 +573,7 @@ const unscheduledTask = new mongoose.Schema(
     outcomes: { type: String, default: "" },
     status: { type: String, default: "In Progress" },
     adminApprovedAt: { type: String, default: "" },
+    adminRemarks: { type: String, default: "" },
     employeeID: { type: String, default: "" },
   },
   { timestamps: true }

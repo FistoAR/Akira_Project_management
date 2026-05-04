@@ -1,7 +1,6 @@
 const express = require('express');
 const router = express.Router();
 const {
-  Budgetary,
   ReturnOfInvestment,
   Project_Details,
   Employee_details,
@@ -11,20 +10,17 @@ const {
 
 router.get('/', async (req, res) => {
   try {
+    const { userId, role } = req.query; // Pass the current user's ID and role
     const projects = await Project_Details.find({});
+    const now = new Date();
+    const currentMonth = now.toLocaleString('default', { month: 'long', year: 'numeric' });
     
-
     const pendingROI = [];
     const updatedROI = [];
+    const missedROI = [];
 
-    const completedProjects = projects.filter(project => {
-      const isComplete = project.percentage === 100;
-      return isComplete;
-    });
-
-
-    for (const project of completedProjects) {
-            let projectName = `Project ${project._id}`;
+    for (const project of projects) {
+      let projectName = `Project ${project._id}`;
       let clientName = 'Unknown Client';
       let companyLogo = null;
       
@@ -45,212 +41,125 @@ router.get('/', async (req, res) => {
           const employee = await Employee_details.findOne({ _id: project.employeeID });
           teamHeadName = employee?.employeeName || project.employeeID;
         } catch (err) {
-          console.error('Error fetching employee:', err);
           teamHeadName = project.employeeID;
         }
       }
 
       const roiData = await ReturnOfInvestment.findOne({ projectId: project._id.toString() });
 
-      if (!roiData) {
-        const notification = {
-          id: `roi_pending_${project._id}`,
-          type: 'Projects',
-          subType: 'ROI',
-          roiSubType: 'Pending',
-          projectId: project._id.toString(),
-          projectName: projectName, 
-          clientName: clientName,
-          companyLogo: companyLogo, 
-          teamHeadName: teamHeadName,
-          projectCompletedDate: project.updatedAt,
-          createdAt: project.updatedAt,
-          unread: true,
-          employeeId: project.employeeID,
-          accessGrantedTo: project.accessGrantedTo || [],
-          employees: project.employees || [],
-        };
+      const notificationBase = {
+        projectId: project._id.toString(),
+        projectName: projectName,
+        clientName: clientName,
+        companyLogo: companyLogo,
+        teamHeadName: teamHeadName,
+        employeeId: project.employeeID, // Crucial for access check
+        accessGrantedTo: project.accessGrantedTo || [], // Crucial for access check
+        type: 'Projects',
+        subType: 'ROI',
+        unread: true,
+      };
+
+      // 1) Project completed > 1 day with no ROI
+      if (project.percentage === 100 && !roiData) {
+        const completedAt = new Date(project.updatedAt || project.createdAt);
+        const diffDays = Math.floor((now - completedAt) / (1000 * 60 * 60 * 24));
         
-        pendingROI.push(notification);
-      } else {
-        const history = roiData.ReturnOfInvestment?.history || [];
-        
-        if (history.length === 0) continue;
-
-        const sortedHistory = [...history].sort((a, b) => 
-          new Date(b.updatedAt || b.createdAt) - new Date(a.updatedAt || a.createdAt)
-        );
-
-        const latestHistory = sortedHistory[0];
-
-        const olderHistory = sortedHistory.slice(1);
-
-        let updaterName = teamHeadName;
-        if (latestHistory.updatedBy) {
-          try {
-            const updater = await Employee_details.findOne({ _id: latestHistory.updatedBy });
-            updaterName = updater?.employeeName || latestHistory.updatedBy;
-          } catch (err) {
-            console.error('Error fetching updater:', err);
-            updaterName = latestHistory.updatedBy;
-          }
+        if (diffDays >= 1) {
+          pendingROI.push({
+            ...notificationBase,
+            id: `roi_pending_${project._id}`,
+            roiSubType: 'Pending',
+            projectCompletedDate: project.updatedAt,
+            message: 'ROI not updated (1+ days since completion)',
+            createdAt: project.updatedAt,
+          });
         }
+      }
 
-        const monthlyROI = calculateMonthlyROI(
-          latestHistory.totalBudget,
-          latestHistory.roiPeriod
-        );
+      if (roiData) {
+        // 2) Updated returns
+        const latestReturn = roiData.monthlyReturns.length > 0 
+          ? roiData.monthlyReturns[roiData.monthlyReturns.length - 1] 
+          : null;
 
-        const profitLoss = calculateProfitLoss(
-          latestHistory.plannedCost,
-          latestHistory.actualCost
-        );
-
-        // ✅ Build the history array for older entries
-        const historyArray = [];
-        for (const historyItem of olderHistory) {
-          let historyUpdaterName = teamHeadName;
-          if (historyItem.updatedBy) {
-            try {
-              const updater = await Employee_details.findOne({ _id: historyItem.updatedBy });
-              historyUpdaterName = updater?.employeeName || historyItem.updatedBy;
-            } catch (err) {
-              historyUpdaterName = historyItem.updatedBy;
-            }
-          }
-
-          historyArray.push({
-            historyId: historyItem._id.toString(),
-            updatedBy: historyUpdaterName,
-            createdAt: historyItem.createdAt,
-            updatedAt: historyItem.updatedAt || historyItem.createdAt,
-            totalBudget: parseFloat(historyItem.totalBudget) || 0,
-            roiPeriod: parseInt(historyItem.roiPeriod) || 0,
-            roiPerMonth: calculateMonthlyROI(historyItem.totalBudget, historyItem.roiPeriod),
-            totalPlannedCost: parseFloat(historyItem.plannedCost) || 0,
-            totalActualCost: parseFloat(historyItem.actualCost) || 0,
-            profitLoss: calculateProfitLoss(historyItem.plannedCost, historyItem.actualCost),
-            status: historyItem.status,
-            remarks: historyItem.remarks || '',
+        if (latestReturn) {
+          const isUnread = userId ? !latestReturn.readBy.includes(userId) : true;
+          updatedROI.push({
+            ...notificationBase,
+            id: `roi_updated_${project._id}_${latestReturn._id}`,
+            roiSubType: 'Updated',
+            roiSubmittedDate: latestReturn.createdAt,
+            amount: latestReturn.amount,
+            month: latestReturn.month,
+            returnId: latestReturn._id,
+            unread: isUnread,
+            createdAt: latestReturn.createdAt,
           });
         }
 
-        // ✅ Create the main notification with latest data + history
-        updatedROI.push({
-          id: `roi_updated_${project._id}_${latestHistory._id}`,
-          type: 'Projects',
-          subType: 'ROI',
-          roiSubType: 'Updated',
-          projectId: project._id.toString(),
-          historyId: latestHistory._id.toString(),
-          projectName: projectName, // ✅ Now uses actual project name
-          clientName: clientName,
-          companyLogo: companyLogo, // ✅ Add company logo
-          teamHeadName: updaterName,
-          projectCompletedDate: project.updatedAt,
-          roiSubmittedDate: latestHistory.createdAt,
-          createdAt: latestHistory.createdAt,
-          updatedAt: latestHistory.updatedAt || latestHistory.createdAt,
-          totalBudget: parseFloat(latestHistory.totalBudget) || 0,
-          roiPeriod: parseInt(latestHistory.roiPeriod) || 0,
-          roiPerMonth: monthlyROI,
-          totalPlannedCost: parseFloat(latestHistory.plannedCost) || 0,
-          totalActualCost: parseFloat(latestHistory.actualCost) || 0,
-          profitLoss: profitLoss,
-          costType: roiData.costType || 'INR',
-          unread: !latestHistory.notificationFlag,
-          employeeId: project.employeeID,
-          accessGrantedTo: project.accessGrantedTo || [],
-          employees: project.employees || [],
-          status: latestHistory.status,
-          remarks: latestHistory.remarks || '',
-          history: historyArray,
-        });
-
+        // 3) Missed months
+        const hasCurrentMonthEntry = roiData.monthlyReturns.some(r => r.month === currentMonth);
+        if (!hasCurrentMonthEntry) {
+          missedROI.push({
+            ...notificationBase,
+            id: `roi_missed_${project._id}_${currentMonth}`,
+            roiSubType: 'Missed',
+            message: `ROI not entered for ${currentMonth}`,
+            month: currentMonth,
+            createdAt: now,
+          });
+        }
       }
     }
 
-
     res.status(200).json({
       success: true,
-      data: {
-        pending: pendingROI,
-        updated: updatedROI,
-      },
+      data: { pending: pendingROI, updated: updatedROI, missed: missedROI },
       counts: {
         pending: pendingROI.length,
         updated: updatedROI.filter(r => r.unread).length,
+        missed: missedROI.length,
+        totalUnread: pendingROI.length + updatedROI.filter(r => r.unread).length + missedROI.length
       }
     });
   } catch (error) {
     console.error('Error fetching ROI notifications:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to fetch ROI notifications',
-      error: error.message,
-    });
+    res.status(500).json({ success: false, message: 'Failed to fetch ROI notifications', error: error.message });
   }
 });
 
 
 router.patch('/mark-read', async (req, res) => {
   try {
-    const { projectId, historyId } = req.body;
+    const { projectId, returnId, userId } = req.body;
 
-    if (!projectId || !historyId) {
-      return res.status(400).json({
-        success: false,
-        message: 'projectId and historyId are required',
-      });
+    if (!projectId || !userId) {
+      return res.status(400).json({ success: false, message: 'projectId and userId are required' });
     }
 
     const roiData = await ReturnOfInvestment.findOne({ projectId });
+    if (!roiData) return res.status(404).json({ success: false, message: 'ROI data not found' });
 
-    if (!roiData) {
-      return res.status(404).json({
-        success: false,
-        message: 'ROI data not found',
-      });
+    if (returnId) {
+      // Mark specific monthly return as read
+      const monthlyReturn = roiData.monthlyReturns.id(returnId);
+      if (monthlyReturn && !monthlyReturn.readBy.includes(userId)) {
+        monthlyReturn.readBy.push(userId);
+      }
+    } else {
+      // Mark general ROI alert as read
+      if (!roiData.roiNotUpdatedReadBy.includes(userId)) {
+        roiData.roiNotUpdatedReadBy.push(userId);
+      }
     }
 
-    // Find and update the specific history item
-    const historyItem = roiData.ReturnOfInvestment.history.id(historyId);
-    
-    if (!historyItem) {
-      return res.status(404).json({
-        success: false,
-        message: 'History item not found',
-      });
-    }
-
-    historyItem.notificationFlag = true;
     await roiData.save();
-
-    res.status(200).json({
-      success: true,
-      message: 'Notification marked as read',
-    });
+    res.status(200).json({ success: true, message: 'Notification marked as read' });
   } catch (error) {
     console.error('Error marking notification as read:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to mark notification as read',
-      error: error.message,
-    });
+    res.status(500).json({ success: false, message: 'Failed to mark notification as read', error: error.message });
   }
 });
-
-// Helper functions
-function calculateMonthlyROI(totalBudget, roiPeriod) {
-  const budget = parseFloat(totalBudget) || 0;
-  const period = parseInt(roiPeriod) || 1;
-  return budget / period;
-}
-
-function calculateProfitLoss(totalPlannedCost, totalActualCost) {
-  const budget = parseFloat(totalPlannedCost) || 0;
-  const cost = parseFloat(totalActualCost) || 0;
-  return budget - cost;
-}
 
 module.exports = router;

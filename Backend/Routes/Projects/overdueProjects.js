@@ -9,7 +9,12 @@ router.get("/", async (req, res) => {
     const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
 
     const incompleteProjects = await Project_Details.aggregate([
-      { $match: { percentage: { $lt: 100 } } },
+      { 
+        $match: { 
+          percentage: { $lt: 100 },
+          status: { $nin: ["Hold", "Canceled", "Cancelled", "hold", "canceled", "cancelled"] } 
+        } 
+      },
 
       {
         $addFields: {
@@ -54,6 +59,7 @@ router.get("/", async (req, res) => {
           percentage: 1,
           employees: 1,
           accessGrantedTo: 1,
+          status: 1,
           createdAt: 1,
           updatedAt: 1,
           correctionDate: 1, 
@@ -113,15 +119,15 @@ router.get("/", async (req, res) => {
           companyLogo: project.companyLogo || null,
           teamHeadName: project.teamHeadName || "Unknown",
           deadlineDate: deadlineIso,
-          projectStatus: project.percentage < 100 ? "In Progress" : "Completed",
+          projectStatus: project.status || "In Progress",
           completionPercentage: project.percentage || 0,
           assignedDate: project.createdAt,
           remarks: "",
           createdAt: project.createdAt,
           updatedAt: project.updatedAt,
           unread: true,
-          employeeId: project.employeeID,
-          accessGrantedTo: project.accessGrantedTo || [],
+          employeeId: project.employeeID, // Crucial for access check
+          accessGrantedTo: project.accessGrantedTo || [], // Crucial for access check
           employees: project.employees || [],
           costType: "INR",
         });

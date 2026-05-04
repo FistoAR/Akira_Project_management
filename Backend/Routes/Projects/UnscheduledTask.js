@@ -66,6 +66,15 @@ router.post("/create", async (req, res) => {
     });
 
     await newTask.save();
+    
+    // Notify the reporting person (Admin) about the new task
+    if (req.io) {
+      req.io.to(reportingPerson).emit("new_unscheduled_task", {
+        message: "A new unscheduled task requires your attention.",
+        taskId: newTask._id,
+        taskName: newTask.taskName
+      });
+    }
 
     res.status(201).json({
       message: "Task created successfully",
@@ -124,17 +133,7 @@ router.get("/today/:employeeID", async (req, res) => {
 
     const tasks = await UnscheduledTask.find({
       employeeID,
-      $or: [
-        {
-          createdAt: {
-            $gte: today,
-            $lt: tomorrow
-          }
-        },
-        {
-          status: "In Progress"
-        }
-      ]
+      status: "In Progress",
     }).sort({ createdAt: -1 });
 
     res.status(200).json(tasks);
@@ -150,23 +149,38 @@ router.get("/today/:employeeID", async (req, res) => {
 router.put("/update/:taskId", async (req, res) => {
   try {
     const { taskId } = req.params;
-    const { outcomes } = req.body;
+    const { outcomes, startTime, endTime } = req.body;
 
     if (!outcomes) {
       return res.status(400).json({ message: "Outcomes are required" });
     }
 
+    const updateFields = {
+      outcomes,
+      status: "Under Review",
+      adminApprovedAt: "",   // reset so task re-enters the Need Review queue
+      adminRemarks: "",      // clear previous feedback
+    };
+    if (startTime !== undefined) updateFields.startTime = startTime;
+    if (endTime !== undefined) updateFields.endTime = endTime;
+
     const updatedTask = await UnscheduledTask.findByIdAndUpdate(
       taskId,
-      {
-        outcomes,
-        status: "Under Review"
-      },
+      updateFields,
       { new: true }
     );
 
     if (!updatedTask) {
       return res.status(404).json({ message: "Task not found" });
+    }
+
+    // Notify the reporting person (Admin) that a task has been updated and needs review again
+    if (req.io && updatedTask.reportingPerson) {
+      req.io.to(updatedTask.reportingPerson).emit("unscheduled_task_updated", {
+        message: `An unscheduled task "${updatedTask.taskName}" has been updated and requires review.`,
+        taskId: updatedTask._id,
+        taskName: updatedTask.taskName
+      });
     }
 
     res.status(200).json({
@@ -189,17 +203,18 @@ router.get("/review-reports/:adminId", async (req, res) => {
       {
         $match: { 
           status: "Under Review",
-          reportingPerson: adminId,
-          $or: [
-            { adminApprovedAt: "" },
-            { adminApprovedAt: null }
-          ]
+          reportingPerson: adminId
+        }
+      },
+      {
+        $addFields: {
+          employeeObjId: { $toObjectId: "$employeeID" }
         }
       },
       {
         $lookup: {
           from: "employee_details",
-          localField: "employeeID",
+          localField: "employeeObjId",
           foreignField: "_id",
           as: "employeeInfo"
         }
@@ -221,6 +236,7 @@ router.get("/review-reports/:adminId", async (req, res) => {
           outcomes: 1,
           status: 1,
           createdAt: 1,
+          adminRemarks: 1,
           employeeName: "$employeeInfo.employeeName",
           employeeID: 1
         }
@@ -247,13 +263,19 @@ router.get("/reviewed-reports/:adminId", async (req, res) => {
       {
         $match: { 
           reportingPerson: adminId,
-          adminApprovedAt: { $ne: "", $exists: true, $ne: null }
+          status: { $in: ["Completed", "Delayed Completed"] },
+          adminApprovedAt: { $exists: true, $nin: ["", null] }
+        }
+      },
+      {
+        $addFields: {
+          employeeObjId: { $toObjectId: "$employeeID" }
         }
       },
       {
         $lookup: {
           from: "employee_details",
-          localField: "employeeID",
+          localField: "employeeObjId",
           foreignField: "_id",
           as: "employeeInfo"
         }
@@ -276,6 +298,7 @@ router.get("/reviewed-reports/:adminId", async (req, res) => {
           status: 1,
           createdAt: 1,
           adminApprovedAt: 1,
+          adminRemarks: 1,
           employeeName: "$employeeInfo.employeeName",
           employeeID: 1
         }
@@ -298,7 +321,7 @@ router.get("/reviewed-reports/:adminId", async (req, res) => {
 router.put("/admin-update/:taskId", async (req, res) => {
   try {
     const { taskId } = req.params;
-    const { status } = req.body;
+    const { status, remarks } = req.body;
 
     const validStatuses = ["In Progress", "Delayed Completed", "Completed"];
     if (!validStatuses.includes(status)) {
@@ -309,13 +332,25 @@ router.put("/admin-update/:taskId", async (req, res) => {
       taskId,
       {
         status,
-        adminApprovedAt: new Date().toISOString()
+        // Only stamp reviewedAt for final statuses; reset if sending back to In Progress
+        adminApprovedAt: status === "In Progress" ? "" : new Date().toISOString(),
+        adminRemarks: remarks || ""
       },
       { new: true }
     );
 
     if (!updatedTask) {
       return res.status(404).json({ message: "Task not found" });
+    }
+
+    // Notify the employee that their task status has been updated
+    if (req.io && updatedTask.employeeID) {
+      req.io.to(updatedTask.employeeID).emit("unscheduled_task_status_changed", {
+        message: `The status of your task "${updatedTask.taskName}" has been changed to ${status}.`,
+        taskId: updatedTask._id,
+        status: status,
+        remarks: remarks || ""
+      });
     }
 
     res.status(200).json({
